@@ -1,0 +1,21 @@
+{
+    "name": "LowPolyFPS2.Networking.Tests",
+    "rootNamespace": "LowPolyFPS2.Networking.Tests",
+    "references": [
+        "LowPolyFPS2.Networking"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false,
+    "optionalUnityReferences": [
+        "TestAssemblies"
+    ]
+}

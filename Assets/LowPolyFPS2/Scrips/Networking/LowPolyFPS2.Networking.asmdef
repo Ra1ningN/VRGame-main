@@ -1,0 +1,14 @@
+{
+    "name": "LowPolyFPS2.Networking",
+    "rootNamespace": "LowPolyFPS2.Networking",
+    "references": [],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
