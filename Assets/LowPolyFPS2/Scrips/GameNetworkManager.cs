@@ -19,7 +19,7 @@ public class GameNetworkManager : NetworkManager
     public GameObject gamePlayerPrefab;
     public string lobbyScenePath = "Assets/LowPolyFPS2/Scenes/LowPolyFPS2_Lobby.unity";
     public string gameScenePath = "Assets/LowPolyFPS2/Scenes/LowPolyFPS2_Demo.unity";
-    public string sessionRoomCode = "1111";
+    public string sessionRoomCode = "";
 
     [Header("Match Rules")]
     public MatchLengthPreset matchLengthPreset = MatchLengthPreset.Standard;
@@ -38,7 +38,7 @@ public class GameNetworkManager : NetworkManager
     private readonly Dictionary<int, string> cachedPlayerNames = new Dictionary<int, string>();
     private readonly Dictionary<int, WeaponLoadout> cachedLoadouts = new Dictionary<int, WeaponLoadout>();
     private Coroutine clientRecoveryRoutine;
-    private string pendingLobbyStatus;
+    private bool clientConnected;
     private bool intentionalClientLeave;
     private ServerBotManager serverBotManager;
     private TransportError? lastClientTransportError;
@@ -58,6 +58,7 @@ public class GameNetworkManager : NetworkManager
         }
 
         base.Awake();
+        sessionRoomCode = "";
         UseLobbyPlayerPrefabIfNeeded();
     }
 
@@ -70,6 +71,10 @@ public class GameNetworkManager : NetworkManager
     public override void OnStopServer()
     {
         StopServerBotFill(false);
+        cachedTeams.Clear();
+        cachedPlayerNames.Clear();
+        cachedLoadouts.Clear();
+        ResetSession();
         base.OnStopServer();
     }
 
@@ -82,6 +87,7 @@ public class GameNetworkManager : NetworkManager
 
     public override void OnClientConnect()
     {
+        clientConnected = true;
         base.OnClientConnect();
         lastClientTransportError = null;
         lastClientTransportReason = "";
@@ -139,16 +145,16 @@ public class GameNetworkManager : NetworkManager
     {
         bool disconnectedInGame = IsGameScene(SceneManager.GetActiveScene().path);
         bool leftIntentionally = intentionalClientLeave;
-        bool wasHost = NetworkServer.active;
-        string disconnectReason = leftIntentionally
+        bool wasHost = NetworkServer.active || mode == NetworkManagerMode.Host;
+        bool wasConnected = clientConnected;
+        bool timedOut = lastClientTransportError == TransportError.Timeout;
+        string disconnectReason = wasHost ? "host stopped" : leftIntentionally
             ? "intentional leave"
             : lastClientTransportError.HasValue
                 ? $"transport error={lastClientTransportError.Value} detail={lastClientTransportReason}"
                 : "connection lost or remote host stopped";
         Debug.Log($"[Lobby] Client disconnected reason={disconnectReason} scene='{SceneManager.GetActiveScene().path}'");
-        intentionalClientLeave = false;
-        lastClientTransportError = null;
-        lastClientTransportReason = "";
+        ResetSession();
         base.OnClientDisconnect();
 
         if (wasHost)
@@ -156,6 +162,7 @@ public class GameNetworkManager : NetworkManager
 
         string status = leftIntentionally
             ? disconnectedInGame ? "Left match." : "Left room."
+            : !wasConnected ? (timedOut ? "Connection timed out." : "Could not connect to host.")
             : "Connection to host lost.";
         RecoverLocalClientToLobby(status);
     }
@@ -165,7 +172,7 @@ public class GameNetworkManager : NetworkManager
         bool stoppedInGame = IsGameScene(SceneManager.GetActiveScene().path);
         base.OnStopHost();
 
-        if (stoppedInGame)
+        if (stoppedInGame || IsLobbyScene(SceneManager.GetActiveScene().path))
             RecoverLocalClientToLobby("Host session closed.");
     }
 
@@ -388,11 +395,15 @@ public class GameNetworkManager : NetworkManager
         StopClient();
     }
 
-    public bool TryConsumePendingLobbyStatus(out string status)
+    void ResetSession()
     {
-        status = pendingLobbyStatus;
-        pendingLobbyStatus = "";
-        return !string.IsNullOrWhiteSpace(status);
+        intentionalClientLeave = false;
+        clientConnected = false;
+        lastClientTransportError = null;
+        lastClientTransportReason = "";
+        sessionRoomCode = "";
+        networkAddress = "localhost";
+        UseLobbyPlayerPrefabIfNeeded();
     }
 
     public override void OnServerSceneChanged(string sceneName)
@@ -521,11 +532,9 @@ public class GameNetworkManager : NetworkManager
 
     private void RecoverLocalClientToLobby(string status)
     {
-        pendingLobbyStatus = status;
         if (IsLobbyScene(SceneManager.GetActiveScene().path))
         {
             LobbyRoomScreen.ShowRecoveryStatusNow(status);
-            pendingLobbyStatus = "";
             return;
         }
 

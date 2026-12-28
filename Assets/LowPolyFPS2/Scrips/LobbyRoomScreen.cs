@@ -71,7 +71,7 @@ public class LobbyRoomScreen : MonoBehaviour
     private TMP_Text volumeSettingsText;
     private TMP_Text moveSpeedSettingsText;
     private TMP_Text turnAmountSettingsText;
-    private string currentRoomCode = "1111";
+    private string currentRoomCode = "";
     private string pendingPlayerName = "Player";
     private WeaponLoadout? pendingLocalLoadout;
     private float nextNameRequestTime;
@@ -79,7 +79,8 @@ public class LobbyRoomScreen : MonoBehaviour
     private PlayerWaitController lastNameRequestTarget;
     private Coroutine broadcastRoutine;
     private Coroutine discoveryRoutine;
-    private UdpClient broadcastUdp;
+    private bool joining;
+    private float joinDeadline;
     private UdpClient discoveryUdp;
     private GameObject persistenceRoot;
     private Vector2 fittedWorldSize;
@@ -100,6 +101,8 @@ public class LobbyRoomScreen : MonoBehaviour
         if (activeInstance == null)
             return;
 
+        activeInstance.StopDiscovery();
+        activeInstance.StopBroadcast();
         activeInstance.ShowMain();
         activeInstance.SetStatus(pendingRecoveryStatus);
         pendingRecoveryStatus = "";
@@ -153,14 +156,6 @@ public class LobbyRoomScreen : MonoBehaviour
             return;
         }
 
-        if (NetworkManager.singleton is GameNetworkManager gameManager &&
-            gameManager.TryConsumePendingLobbyStatus(out string recoveryStatus))
-        {
-            ShowMain();
-            SetStatus(recoveryStatus);
-            return;
-        }
-
         if (NetworkServer.active || NetworkClient.active || NetworkClient.isConnected)
         {
             RestoreConnectedLobby();
@@ -206,6 +201,18 @@ public class LobbyRoomScreen : MonoBehaviour
     {
         RefreshCanvasEventCamera();
 
+        if (joining && NetworkClient.isConnected && NetworkClient.ready && NetworkClient.localPlayer != null)
+        {
+            joining = false;
+            ShowLobby(false);
+        }
+        else if (joining && Time.realtimeSinceStartup >= joinDeadline)
+        {
+            joining = false;
+            NetworkManager.singleton.StopClient();
+            ShowMain();
+            SetStatus("Connection timed out.");
+        }
         RefreshLobbyList();
     }
 
@@ -406,6 +413,8 @@ public class LobbyRoomScreen : MonoBehaviour
 
     void StartServerRoom()
     {
+        if (NetworkServer.active || NetworkClient.active || joining) return;
+        StopDiscovery();
         CommitPlayerName(nameInput.text);
         currentRoomCode = NormalizeRoomCode(roomInput.text, "1111");
         if (!IsFourDigitRoomCode(currentRoomCode))
@@ -421,6 +430,17 @@ public class LobbyRoomScreen : MonoBehaviour
             return;
         }
 
+        // Mirror enters Host mode before KCP binds. Check for a busy UDP port first.
+        if (manager.transport is PortTransport port)
+        {
+            try { using (new UdpClient(port.Port)) { } }
+            catch (SocketException)
+            {
+                currentRoomCode = "";
+                SetStatus($"Game port {port.Port} unavailable.");
+                return;
+            }
+        }
         manager.networkAddress = "localhost";
         manager.onlineScene = "";
         if (manager is GameNetworkManager gameManager)
@@ -431,7 +451,24 @@ public class LobbyRoomScreen : MonoBehaviour
         }
 
         Debug.Log($"LobbyRoomScreen: StartHost room={currentRoomCode}, playerPrefab={(manager.playerPrefab != null ? manager.playerPrefab.name : "null")}.");
-        manager.StartHost();
+        try { manager.StartHost(); }
+        catch (SocketException ex)
+        {
+            Debug.LogWarning($"[Lobby] Host start failed: {ex.Message}");
+            manager.StopHost();
+            if (!NetworkServer.active) NetworkServer.Shutdown();
+            if (manager is GameNetworkManager failed) failed.sessionRoomCode = "";
+            ShowMain();
+            SetStatus("Cannot start host. Check the game port.");
+            return;
+        }
+        if (!NetworkServer.active || !manager.transport.ServerActive())
+        {
+            manager.StopHost();
+            ShowMain();
+            SetStatus("Host did not start.");
+            return;
+        }
         Debug.Log($"LobbyRoomScreen: Host state server={NetworkServer.active}, clientActive={NetworkClient.active}, clientConnected={NetworkClient.isConnected}.");
         Debug.Log($"[Lobby] HOST started\nroom={currentRoomCode}");
         StartBroadcast();
@@ -441,6 +478,14 @@ public class LobbyRoomScreen : MonoBehaviour
 
     void StartClientRoom()
     {
+        if (joining || discoveryRoutine != null)
+        {
+            Cancel();
+            SetStatus("Join cancelled.");
+            return;
+        }
+        if (NetworkClient.active || NetworkServer.active) return;
+        StopDiscovery();
         CommitPlayerName(nameInput.text);
         currentRoomCode = NormalizeRoomCode(roomInput.text, "");
         if (!IsFourDigitRoomCode(currentRoomCode))
@@ -451,8 +496,6 @@ public class LobbyRoomScreen : MonoBehaviour
 
         SetStatus($"Searching {currentRoomCode}...");
         Debug.Log($"[Lobby] Searching room {currentRoomCode}");
-        if (NetworkManager.singleton is GameNetworkManager gameManager)
-            gameManager.SetSessionRoomCode(currentRoomCode);
         StartDiscovery(currentRoomCode);
     }
 
@@ -590,8 +633,11 @@ public class LobbyRoomScreen : MonoBehaviour
 
     void ShowMain()
     {
+        joining = false;
+        serverButton.interactable = true;
+        SetButtonLabel(clientButton, "Enter Room");
         ClearInputFocus();
-        currentRoomCode = "1111";
+        currentRoomCode = "";
         roomInput.text = "";
         SetStatus("");
         mainPanel.SetActive(true);
@@ -1304,83 +1350,88 @@ public class LobbyRoomScreen : MonoBehaviour
         return foundPlayer;
     }
 
+    readonly List<LobbyDiscoveryAddressResolver.LanRoute> discoveryRoutes = new List<LobbyDiscoveryAddressResolver.LanRoute>();
+    readonly List<(UdpClient socket, IPEndPoint target, byte[] data)> announcements =
+        new List<(UdpClient, IPEndPoint, byte[])>();
+
+    void ReadLanRoutes()
+    {
+        discoveryRoutes.Clear();
+        try { discoveryRoutes.AddRange(LobbyDiscoveryAddressResolver.GetLanRoutes()); }
+        catch (Exception ex) { Debug.LogWarning($"[Lobby] LAN enumeration failed: {ex.Message}"); }
+    }
+
+    void AddAnnouncement(IPAddress source, IPAddress target)
+    {
+        UdpClient sender = null;
+        try
+        {
+            sender = new UdpClient(new IPEndPoint(source, 0));
+            sender.EnableBroadcast = true;
+            var payload = Encoding.UTF8.GetBytes($"{DiscoveryPrefix}|{currentRoomCode}|{source}");
+            announcements.Add((sender, new IPEndPoint(target, RoomDiscoveryPort), payload));
+            Debug.Log($"[Lobby] Advertising room={currentRoomCode} source={source} target={target}:{RoomDiscoveryPort}");
+        }
+        catch (SocketException ex)
+        {
+            sender?.Close();
+            Debug.LogWarning($"[Lobby] Cannot advertise on {source}: {ex.Message}");
+        }
+    }
+
     void StartBroadcast()
     {
         StopBroadcast();
-        broadcastRoutine = StartCoroutine(BroadcastRoutine());
+        ReadLanRoutes();
+        foreach (var route in discoveryRoutes)
+            AddAnnouncement(route.Address, route.Broadcast);
+        if (announcements.Count == 0)
+            Debug.LogWarning("[Lobby] No usable LAN interface. Only same-device discovery is available.");
+        AddAnnouncement(IPAddress.Loopback, IPAddress.Loopback);
+        if (announcements.Count > 0)
+            broadcastRoutine = StartCoroutine(BroadcastRoutine());
     }
 
     void StopBroadcast()
     {
         if (broadcastRoutine != null)
-        {
             StopCoroutine(broadcastRoutine);
-            broadcastRoutine = null;
-        }
-
-        if (broadcastUdp != null)
-        {
-            broadcastUdp.Close();
-            broadcastUdp = null;
-        }
+        broadcastRoutine = null;
+        foreach (var item in announcements)
+            item.socket.Close();
+        announcements.Clear();
     }
 
     IEnumerator BroadcastRoutine()
     {
-        IPEndPoint endPoint = new IPEndPoint(IPAddress.Broadcast, RoomDiscoveryPort);
-        IPEndPoint loopbackEndPoint = new IPEndPoint(IPAddress.Loopback, RoomDiscoveryPort);
-        WaitForSeconds wait = new WaitForSeconds(1f);
-
-        try
-        {
-            broadcastUdp = new UdpClient();
-            broadcastUdp.EnableBroadcast = true;
-            Debug.Log(
-                $"[Lobby] Discovery broadcast active room={currentRoomCode} " +
-                $"targets=255.255.255.255:{RoomDiscoveryPort},127.0.0.1:{RoomDiscoveryPort}");
-        }
-        catch (SocketException exception)
-        {
-            Debug.LogWarning($"Room broadcast could not start: {exception.Message}");
-            Debug.LogWarning($"[Lobby] Broadcast start failed reason={exception.Message}");
-            SetStatus($"Room {currentRoomCode} created, but LAN discovery is unavailable.");
-            broadcastRoutine = null;
-            yield break;
-        }
-
+        var wait = new WaitForSecondsRealtime(1f);
         while (NetworkServer.active)
         {
-            string message = $"{DiscoveryPrefix}|{currentRoomCode}|{GetLocalIPv4()}";
-            byte[] data = Encoding.UTF8.GetBytes(message);
-            try
+            foreach (var item in announcements)
             {
-                broadcastUdp.Send(data, data.Length, endPoint);
-                broadcastUdp.Send(data, data.Length, loopbackEndPoint);
+                try { item.socket.Send(item.data, item.data.Length, item.target); }
+                catch (SocketException ex)
+                {
+                    Debug.LogWarning($"[Lobby] Broadcast to {item.target} failed: {ex.Message}");
+                }
             }
-            catch (SocketException exception)
-            {
-                Debug.LogWarning($"Room broadcast failed: {exception.Message}");
-                Debug.LogWarning($"[Lobby] Broadcast send failed reason={exception.Message}");
-            }
-            catch (ObjectDisposedException)
-            {
-                yield break;
-            }
-
             yield return wait;
         }
-
+        broadcastRoutine = null;
         StopBroadcast();
     }
 
     void StartDiscovery(string roomCode)
     {
         StopDiscovery();
+        ReadLanRoutes();
+        SetButtonLabel(clientButton, "Cancel");
         discoveryRoutine = StartCoroutine(DiscoveryRoutine(roomCode));
     }
 
     void StopDiscovery()
     {
+        if (clientButton != null && discoveryRoutine != null) SetButtonLabel(clientButton, "Enter Room");
         if (discoveryRoutine != null)
         {
             StopCoroutine(discoveryRoutine);
@@ -1396,6 +1447,7 @@ public class LobbyRoomScreen : MonoBehaviour
 
     IEnumerator DiscoveryRoutine(string roomCode)
     {
+        yield return null; // Assign the coroutine handle before any failure can clean it up.
         SetStatus($"Searching {roomCode}...");
         float deadline = Time.realtimeSinceStartup + Mathf.Max(1f, roomDiscoveryTimeout);
 
@@ -1410,25 +1462,28 @@ public class LobbyRoomScreen : MonoBehaviour
         {
             Debug.LogWarning($"Room discovery could not start: {exception.Message}");
             Debug.LogWarning($"[Lobby] Discovery failed reason={exception.Message}");
+            currentRoomCode = "";
             SetStatus("LAN room search is unavailable.");
-            discoveryRoutine = null;
+            StopDiscovery();
             yield break;
         }
 
         while (Time.realtimeSinceStartup < deadline)
         {
-            while (discoveryUdp.Available > 0)
+            for (int packet = 0; packet < 32; ++packet)
             {
                 IPEndPoint remote = new IPEndPoint(IPAddress.Any, 0);
                 string message;
                 try
                 {
+                    if (discoveryUdp.Available == 0) break;
                     message = Encoding.UTF8.GetString(discoveryUdp.Receive(ref remote));
                 }
                 catch (SocketException exception)
                 {
                     Debug.LogWarning($"Room discovery receive failed: {exception.Message}");
                     Debug.LogWarning($"[Lobby] Discovery receive failed reason={exception.Message}");
+                    currentRoomCode = "";
                     SetStatus("LAN room search was interrupted.");
                     StopDiscovery();
                     yield break;
@@ -1441,8 +1496,9 @@ public class LobbyRoomScreen : MonoBehaviour
                 if (TryParseBroadcast(message, roomCode, remote, out string address))
                 {
                     Debug.Log($"[Lobby] Discovered room {roomCode} address={address}");
-                    Connect(address);
                     StopDiscovery();
+                    if (!NetworkServer.active && !NetworkClient.active && !joining)
+                        Connect(address);
                     yield break;
                 }
             }
@@ -1450,8 +1506,9 @@ public class LobbyRoomScreen : MonoBehaviour
             yield return null;
         }
 
-        SetStatus($"Room {roomCode} does not exist.");
-        Debug.LogWarning($"[Lobby] Room {roomCode} does not exist.");
+        currentRoomCode = "";
+        SetStatus($"Room {roomCode} not found on LAN.");
+        Debug.LogWarning($"[Lobby] Search timed out room={roomCode}.");
         StopDiscovery();
     }
 
@@ -1462,7 +1519,7 @@ public class LobbyRoomScreen : MonoBehaviour
         if (parts.Length < 3 || parts[0] != DiscoveryPrefix || parts[1] != roomCode)
             return false;
 
-        address = LobbyDiscoveryAddressResolver.Resolve(parts[2], remote);
+        address = LobbyDiscoveryAddressResolver.ResolveLan(parts[2], remote, discoveryRoutes);
         return !string.IsNullOrWhiteSpace(address);
     }
 
@@ -1475,22 +1532,16 @@ public class LobbyRoomScreen : MonoBehaviour
             return;
         }
 
-        manager.networkAddress = NormalizeAddress(address);
+        manager.networkAddress = address;
         if (manager is GameNetworkManager gameManager)
             gameManager.SetSessionRoomCode(currentRoomCode);
         Debug.Log($"[Lobby] StartClient address={manager.networkAddress}");
-        manager.StartClient();
+        joining = true;
+        serverButton.interactable = false;
+        SetButtonLabel(clientButton, "Cancel");
+        joinDeadline = Time.realtimeSinceStartup + 15f;
         SetStatus($"Connecting to {currentRoomCode}...");
-        ShowLobby(false);
-    }
-
-    string NormalizeAddress(string address)
-    {
-        string value = string.IsNullOrWhiteSpace(address) ? "localhost" : address.Trim();
-        if (value == "127.0.0.1" || value == GetLocalIPv4())
-            return "localhost";
-
-        return value;
+        manager.StartClient();
     }
 
     string NormalizeRoomCode(string rawCode, string emptyFallback)
@@ -1511,24 +1562,6 @@ public class LobbyRoomScreen : MonoBehaviour
     bool IsFourDigitRoomCode(string roomCode)
     {
         return !string.IsNullOrWhiteSpace(roomCode) && roomCode.Length == 4;
-    }
-
-    string GetLocalIPv4()
-    {
-        try
-        {
-            foreach (IPAddress address in Dns.GetHostEntry(Dns.GetHostName()).AddressList)
-            {
-                if (address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(address))
-                    return address.ToString();
-            }
-        }
-        catch
-        {
-            return "localhost";
-        }
-
-        return "localhost";
     }
 
     bool IsParrelSyncClone()
